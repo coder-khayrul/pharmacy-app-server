@@ -29,12 +29,10 @@ const firebaseAuth = getAuth(firebaseApp);
 const app = express();
 const port = Number(process.env.PORT || 4000);
 const mongoClient = new MongoClient(process.env.MONGODB_URI);
-const verifications = mongoClient
-  .db(process.env.MONGODB_DB || "pharmacare")
-  .collection("signupVerifications");
-const medicines = mongoClient
-  .db(process.env.MONGODB_DB || "pharmacare")
-  .collection("medicines");
+const databaseName = process.env.MONGODB_DB?.trim() || "pharmacyadmin";
+const database = mongoClient.db(databaseName);
+const verifications = database.collection("signupVerifications");
+const medicines = database.collection("medicines");
 const otpLifetimeMs = 10 * 60 * 1000;
 const maxOtpAttempts = 5;
 const adminEmails = new Set(
@@ -174,6 +172,36 @@ app.get("/api/medicines", authenticate, requireRoles("admin", "staff"), async (_
   } catch (error) {
     console.error("Medicine inventory request failed", error);
     return response.status(500).json({ message: "Unable to load medicine inventory." });
+  }
+});
+
+app.get("/api/shop/medicines", async (_request, response) => {
+  try {
+    const records = await medicines
+      .find({ isActive: true })
+      .project({ name: 1, currentStock: 1 })
+      .sort({ name: 1 })
+      .toArray();
+    const products = records.map((medicine) => {
+      if (
+        typeof medicine.name !== "string" ||
+        typeof medicine.currentStock !== "number" ||
+        !Number.isFinite(medicine.currentStock)
+      ) {
+        throw new Error(`Medicine ${medicine._id} is missing a valid name or currentStock.`);
+      }
+
+      return {
+        id: medicine._id.toString(),
+        name: medicine.name,
+        inStock: medicine.currentStock > 0,
+      };
+    });
+
+    return response.json({ medicines: products });
+  } catch (error) {
+    console.error("Customer medicine catalog request failed", error);
+    return response.status(500).json({ message: "Unable to load the medicine catalog." });
   }
 });
 
