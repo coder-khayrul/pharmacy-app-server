@@ -1,4 +1,6 @@
 import { createHash, randomInt, timingSafeEqual } from "node:crypto";
+import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import cors from "cors";
 import dotenv from "dotenv";
 import express from "express";
@@ -48,6 +50,7 @@ const verifications = database.collection("signupVerifications");
 const medicines = database.collection("medicines");
 const orders = database.collection("customerOrders");
 const stripeWebhookEvents = database.collection("stripeWebhookEvents");
+let databaseInitialization;
 const otpLifetimeMs = 10 * 60 * 1000;
 const maxOtpAttempts = 5;
 const adminEmails = new Set(
@@ -73,6 +76,15 @@ let cachedBkashTokenExpiresAt = 0;
 let bkashTokenRequest;
 
 app.use(cors());
+app.use(async (_request, response, next) => {
+  try {
+    await initializeDatabase();
+    return next();
+  } catch (error) {
+    console.error("Database initialization failed", error);
+    return response.status(503).json({ message: "The service is temporarily unavailable." });
+  }
+});
 
 const isStripeConfigured = () =>
   Boolean(process.env.STRIPE_SECRET_KEY && process.env.STRIPE_WEBHOOK_SECRET && publicApiUrl);
@@ -438,6 +450,7 @@ const createMailer = () => {
 };
 
 app.get("/api/health", (_request, response) => response.json({ ok: true }));
+app.get("/", (_request, response) => response.json({ ok: true, service: "PharmaCare API" }));
 
 app.get("/api/auth/me", authenticate, (request, response) => {
   return response.json({ uid: request.authUser.uid, role: request.authUser.role });
@@ -1182,15 +1195,27 @@ app.post("/api/auth/signup/complete", async (request, response) => {
   }
 });
 
+const initializeDatabase = () => {
+  if (!databaseInitialization) {
+    databaseInitialization = (async () => {
+      await mongoClient.connect();
+      await verifications.createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 });
+      await verifications.createIndex({ email: 1 }, { unique: true });
+      await orders.createIndex({ customerUid: 1, createdAt: -1 });
+      await orders.createIndex(
+        { customerUid: 1, idempotencyKey: 1 },
+        { unique: true, partialFilterExpression: { idempotencyKey: { $type: "string" } } },
+      );
+    })().catch((error) => {
+      databaseInitialization = undefined;
+      throw error;
+    });
+  }
+  return databaseInitialization;
+};
+
 const start = async () => {
-  await mongoClient.connect();
-  await verifications.createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 });
-  await verifications.createIndex({ email: 1 }, { unique: true });
-  await orders.createIndex({ customerUid: 1, createdAt: -1 });
-  await orders.createIndex(
-    { customerUid: 1, idempotencyKey: 1 },
-    { unique: true, partialFilterExpression: { idempotencyKey: { $type: "string" } } },
-  );
+  await initializeDatabase();
   const quoteExpiryTimer = setInterval(() => {
     void releaseExpiredCurrencyQuotes().catch((error) => {
       console.error("Expired USD checkout quote cleanup failed", error);
@@ -1200,7 +1225,11 @@ const start = async () => {
   app.listen(port, () => console.log(`PharmaCare API listening on port ${port}`));
 };
 
-start().catch((error) => {
-  console.error("Server startup failed", error);
-  process.exit(1);
-});
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  start().catch((error) => {
+    console.error("Server startup failed", error);
+    process.exit(1);
+  });
+}
+
+export default app;
