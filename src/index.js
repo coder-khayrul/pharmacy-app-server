@@ -77,6 +77,7 @@ const verifications = database.collection("signupVerifications");
 const userProfiles = database.collection("users");
 const medicines = database.collection("medicines");
 const orders = database.collection("customerOrders");
+const bkashPaymentVerifications = database.collection("bkashPaymentVerifications");
 const coupons = database.collection("coupons");
 const staffMembers = database.collection("staffMembers");
 const stripeWebhookEvents = database.collection("stripeWebhookEvents");
@@ -98,12 +99,7 @@ const staffEmails = new Set(
 const stripeBdtToUsdRate = process.env.STRIPE_BDT_TO_USD_RATE?.trim() || "";
 const paymentReturnUrl = process.env.PAYMENT_RETURN_URL?.trim() || "pharmacyapp://checkout-result";
 const publicApiUrl = process.env.PUBLIC_API_URL?.trim().replace(/\/+$/, "");
-const bkashBaseUrl = (process.env.BKASH_BASE_URL || "https://tokenized.sandbox.bka.sh/v2/tokenized-checkout")
-  .trim()
-  .replace(/\/+$/, "");
-let cachedBkashToken;
-let cachedBkashTokenExpiresAt = 0;
-let bkashTokenRequest;
+const bkashReceiverNumber = process.env.BKASH_RECEIVER_NUMBER?.trim() || "";
 
 app.use(cors());
 app.use(async (_request, response, next) => {
@@ -119,14 +115,6 @@ app.use(async (_request, response, next) => {
 const isStripeConfigured = () =>
   Boolean(process.env.STRIPE_SECRET_KEY && process.env.STRIPE_WEBHOOK_SECRET && publicApiUrl);
 const isUsdFallbackConfigured = () => isValidBdtUsdRate(stripeBdtToUsdRate);
-const isBkashConfigured = () =>
-  Boolean(
-    publicApiUrl &&
-    process.env.BKASH_USERNAME &&
-    process.env.BKASH_PASSWORD &&
-    process.env.BKASH_APP_KEY &&
-    process.env.BKASH_APP_SECRET,
-  );
 const stripeClient = () => {
   if (!process.env.STRIPE_SECRET_KEY) {
     throw new Error("Stripe test payments are not configured.");
@@ -199,6 +187,11 @@ const makePaymentReturnUrl = (orderId, status) => {
   url.searchParams.set("status", status);
   return url.toString();
 };
+const toBkashPaymentInstructions = (order) => ({
+  receiverNumber: order.bkashReceiverNumber || bkashReceiverNumber,
+  amountMinor: order.totalMinor,
+  reference: order._id.toString(),
+});
 const getMedicinePriceMinor = (medicine) => {
   for (const key of ["price", "sellingPrice", "salePrice", "unitPrice"]) {
     const priceMinor = toMinorUnitsBDT(medicine[key]);
@@ -217,6 +210,13 @@ const toStaffOrderResponse = (order) => ({
     name: order.customer?.name || "Customer",
     phone: order.customer?.phone || "",
   },
+  ...(order.paymentMethod === "bkash" ? {
+    bkashSenderNumber: order.bkashSenderNumber || "",
+    bkashTransactionId: order.bkashTransactionId || "",
+    bkashSubmittedAmount: Number.isSafeInteger(order.bkashSubmittedAmountMinor)
+      ? order.bkashSubmittedAmountMinor / 100
+      : null,
+  } : {}),
   items: order.items.map((item) => ({
     name: item.name,
     quantity: item.quantity,
@@ -285,59 +285,6 @@ const releaseExpiredCurrencyQuotes = async () => {
     currencyQuoteExpiresAt: { $lte: new Date() },
   }).toArray();
   for (const order of expiredOrders) await cancelPendingOrder(order);
-};
-const getBkashToken = async () => {
-  if (cachedBkashToken && cachedBkashTokenExpiresAt > Date.now() + 60_000) {
-    return cachedBkashToken;
-  }
-
-  if (!bkashTokenRequest) {
-    bkashTokenRequest = (async () => {
-      const response = await fetch(`${bkashBaseUrl}/auth/grant-token`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          username: process.env.BKASH_USERNAME,
-          password: process.env.BKASH_PASSWORD,
-        },
-        body: JSON.stringify({
-          app_key: process.env.BKASH_APP_KEY,
-          app_secret: process.env.BKASH_APP_SECRET,
-        }),
-        signal: AbortSignal.timeout(30_000),
-      });
-      const result = await response.json().catch(() => ({}));
-      if (!response.ok || typeof result.id_token !== "string") {
-        throw new Error("Unable to authorize with the bKash payment gateway.");
-      }
-      cachedBkashToken = result.id_token;
-      cachedBkashTokenExpiresAt = Date.now() + Math.max(60, Number(result.expires_in) || 3600) * 1000;
-      return cachedBkashToken;
-    })();
-  }
-  try {
-    return await bkashTokenRequest;
-  } finally {
-    bkashTokenRequest = undefined;
-  }
-};
-const bkashRequest = async (path, body) => {
-  const response = await fetch(`${bkashBaseUrl}/${path}`, {
-    method: "POST",
-    headers: {
-      Authorization: await getBkashToken(),
-      "X-App-Key": process.env.BKASH_APP_KEY,
-      "Content-Type": "application/json",
-      Accept: "application/json",
-    },
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(30_000),
-  });
-  const result = await response.json().catch(() => ({}));
-  if (!response.ok || result.statusCode && result.statusCode !== "0000" || result.errorMessageEn) {
-    throw new Error("The bKash payment gateway could not process this request.");
-  }
-  return result;
 };
 const markStripeOrderPaid = async (session) => {
   const orderId = session.client_reference_id || session.metadata?.orderId;
@@ -769,7 +716,13 @@ app.get("/api/staff/orders", authenticate, requireRoles("admin", "staff"), async
     return response.status(400).json({ message: "The order list limit must be between 1 and 100." });
   }
   const paymentOnly = request.query.paymentOnly === "true";
-  const filter = paymentOnly ? { paymentStatus: { $in: ["due", "pending"] } } : {};
+  const filter = paymentOnly ? {
+    $or: [
+      { paymentStatus: "due" },
+      { paymentStatus: "pending", paymentMethod: { $ne: "bkash" } },
+      { paymentStatus: "pending_verification" },
+    ],
+  } : {};
   try {
     const records = await orders.find(filter)
       .sort({ createdAt: -1 })
@@ -868,15 +821,74 @@ app.patch("/api/staff/orders/:orderId/fulfillment", authenticate, requireRoles("
 });
 
 app.patch("/api/staff/orders/:orderId/payment", authenticate, requireRoles("admin", "staff"), async (request, response) => {
-  if (!ObjectId.isValid(request.params.orderId) || request.body?.verifyCashPayment !== true) {
-    return response.status(400).json({ message: "Provide a valid cash payment verification request." });
+  const isCashVerification = request.body?.verifyCashPayment === true;
+  const isBkashDecision = ["approve", "reject"].includes(request.body?.decision);
+  if (!ObjectId.isValid(request.params.orderId) || (!isCashVerification && !isBkashDecision)) {
+    return response.status(400).json({ message: "Provide a valid payment verification request." });
   }
   try {
     const orderId = new ObjectId(request.params.orderId);
     const order = await orders.findOne({ _id: orderId });
     if (!order) return response.status(404).json({ message: "Order not found." });
     if (order.paymentMethod !== "cash") {
-      return response.status(409).json({ message: "Online payment status can only be confirmed by its payment provider." });
+      if (
+        order.paymentMethod !== "bkash" ||
+        (request.body?.decision !== "approve" && request.body?.decision !== "reject")
+      ) {
+        return response.status(409).json({ message: "Choose an available payment verification action." });
+      }
+      if (order.paymentStatus !== "pending_verification") {
+        return response.status(409).json({ message: "This bKash payment is not awaiting verification." });
+      }
+
+      const decision = request.body.decision;
+      const update = decision === "approve"
+        ? await orders.updateOne(
+            {
+              _id: orderId,
+              paymentMethod: "bkash",
+              paymentStatus: "pending_verification",
+              stockReservationStatus: "reserved",
+            },
+            {
+              $set: {
+                status: "placed",
+                paymentStatus: "paid",
+                fulfillmentStatus: "pending",
+                stockReservationStatus: "committed",
+                paidAt: new Date(),
+                paymentVerifiedAt: new Date(),
+                paymentVerifiedBy: request.authUser.uid,
+              },
+            },
+          )
+        : await orders.updateOne(
+            {
+              _id: orderId,
+              paymentMethod: "bkash",
+              paymentStatus: "pending_verification",
+              stockReservationStatus: "reserved",
+            },
+            {
+              $set: {
+                status: "cancelled",
+                paymentStatus: "rejected",
+                fulfillmentStatus: "not_started",
+                stockReservationStatus: "released",
+                paymentRejectedAt: new Date(),
+                paymentRejectedBy: request.authUser.uid,
+              },
+            },
+          );
+      if (update.modifiedCount !== 1) {
+        return response.status(409).json({ message: "This payment changed. Refresh and try again." });
+      }
+      if (decision === "reject") await restoreInventoryItems(order.items);
+      const updatedOrder = await orders.findOne({ _id: orderId });
+      return response.json({ order: toStaffOrderResponse(updatedOrder) });
+    }
+    if (!isCashVerification) {
+      return response.status(409).json({ message: "Cash payments require cash verification." });
     }
     if (order.paymentStatus === "paid") {
       return response.json({ order: toStaffOrderResponse(order) });
@@ -901,8 +913,8 @@ app.patch("/api/staff/orders/:orderId/payment", authenticate, requireRoles("admi
     const updatedOrder = await orders.findOne({ _id: orderId });
     return response.json({ order: toStaffOrderResponse(updatedOrder) });
   } catch (error) {
-    console.error("Staff cash payment verification failed", error);
-    return response.status(500).json({ message: "Unable to verify this cash payment." });
+    console.error("Staff payment verification failed", error);
+    return response.status(500).json({ message: "Unable to verify this payment." });
   }
 });
 
@@ -1018,7 +1030,13 @@ app.get("/api/admin/orders", authenticate, requireRoles("admin"), async (request
     return response.status(400).json({ message: "The order list limit must be between 1 and 100." });
   }
   try {
-    const filter = paymentOnly ? { paymentStatus: { $in: ["due", "pending"] } } : {};
+    const filter = paymentOnly ? {
+      $or: [
+        { paymentStatus: "due" },
+        { paymentStatus: "pending", paymentMethod: { $ne: "bkash" } },
+        { paymentStatus: "pending_verification" },
+      ],
+    } : {};
     const records = await orders.find(filter).sort({ createdAt: -1 }).limit(limit).toArray();
     return response.json({ orders: records.map(toStaffOrderResponse) });
   } catch (error) {
@@ -1339,7 +1357,7 @@ app.get("/api/shop/medicines", async (_request, response) => {
 
 app.get("/api/checkout/payment-options", (_request, response) => {
   return response.json({
-    bkash: isBkashConfigured(),
+    bkash: Boolean(bkashReceiverNumber),
     stripe: isStripeConfigured(),
     stripeCurrency: "bdt",
     stripeUsdFallback: isStripeConfigured() && isUsdFallbackConfigured(),
@@ -1449,12 +1467,15 @@ app.post("/api/checkout/orders", authenticate, requireRoles("customer"), async (
       if (existingOrder.requestFingerprint !== fingerprint) {
         return response.status(409).json({ message: "This checkout request was already used for different order details." });
       }
-      if (["cancelled", "failed"].includes(existingOrder.paymentStatus)) {
+      if (["cancelled", "failed", "rejected"].includes(existingOrder.paymentStatus)) {
         return response.status(409).json({ message: "This checkout was cancelled or expired. Start a new checkout." });
       }
       return response.status(200).json({
         orderId: existingOrder._id.toString(),
         checkoutUrl: existingOrder.checkoutUrl || undefined,
+        bkashInstructions: existingOrder.paymentMethod === "bkash"
+          ? toBkashPaymentInstructions(existingOrder)
+          : undefined,
         requiresCurrencyConfirmation: existingOrder.requiresCurrencyConfirmation || false,
         currencyQuote: existingOrder.currencyQuote || undefined,
       });
@@ -1516,8 +1537,8 @@ app.post("/api/checkout/orders", authenticate, requireRoles("customer"), async (
         message: "This coupon covers the full order. Select cash on delivery to place it without online payment.",
       });
     }
-    if (paymentMethod === "bkash" && !isBkashConfigured()) {
-      return response.status(503).json({ message: "bKash sandbox payments are not configured on the server." });
+    if (paymentMethod === "bkash" && !bkashReceiverNumber) {
+      return response.status(503).json({ message: "Manual bKash payments are not configured. Set BKASH_RECEIVER_NUMBER on the server." });
     }
     if (paymentMethod === "stripe" && !isStripeConfigured()) {
       return response.status(503).json({ message: "Stripe test payments are not configured on the server." });
@@ -1546,6 +1567,7 @@ app.post("/api/checkout/orders", authenticate, requireRoles("customer"), async (
       totalMinor,
       currency: "BDT",
       paymentMethod,
+      ...(paymentMethod === "bkash" ? { bkashReceiverNumber } : {}),
       paymentStatus: paymentMethod === "cash" ? (totalMinor === 0 ? "paid" : "due") : "pending",
       status: paymentMethod === "cash" ? "placed" : "awaiting_payment",
       fulfillmentStatus: paymentMethod === "cash" ? "pending" : "not_started",
@@ -1567,6 +1589,9 @@ app.post("/api/checkout/orders", authenticate, requireRoles("customer"), async (
           return response.status(200).json({
             orderId: duplicateOrder._id.toString(),
             checkoutUrl: duplicateOrder.checkoutUrl || undefined,
+            bkashInstructions: duplicateOrder.paymentMethod === "bkash"
+              ? toBkashPaymentInstructions(duplicateOrder)
+              : undefined,
             requiresCurrencyConfirmation: duplicateOrder.requiresCurrencyConfirmation || false,
             currencyQuote: duplicateOrder.currencyQuote || undefined,
           });
@@ -1586,24 +1611,10 @@ app.post("/api/checkout/orders", authenticate, requireRoles("customer"), async (
       }
 
       if (paymentMethod === "bkash") {
-        const apiBase = publicApiUrl.replace(/\/+$/, "");
-        const callbackURL = `${apiBase}/checkout/bkash/callback/${orderId.toString()}`;
-        const payment = await bkashRequest("payment/create", {
-          payerReference: request.authUser.uid.slice(0, 100),
-          callbackURL,
-          amount: (totalMinor / 100).toFixed(2),
-          currency: "BDT",
-          intent: "sale",
-          merchantInvoiceNumber: orderId.toString(),
+        return response.status(201).json({
+          orderId: orderId.toString(),
+          bkashInstructions: toBkashPaymentInstructions(order),
         });
-        if (typeof payment.paymentId !== "string" || typeof payment.bkashURL !== "string") {
-          throw new Error("The bKash gateway returned an invalid checkout response.");
-        }
-        await orders.updateOne(
-          { _id: orderId },
-          { $set: { bkashPaymentId: payment.paymentId, checkoutUrl: payment.bkashURL } },
-        );
-        return response.status(201).json({ orderId: orderId.toString(), checkoutUrl: payment.bkashURL });
       }
 
       let checkout;
@@ -1678,6 +1689,193 @@ app.post("/api/checkout/orders", authenticate, requireRoles("customer"), async (
       });
     }
     return response.status(502).json({ message: "Unable to start your payment. Please try again." });
+  }
+});
+
+app.post("/api/checkout/orders/:orderId/bkash/request-otp", authenticate, requireRoles("customer"), async (request, response) => {
+  const { senderNumber, transactionId } = request.body || {};
+  const normalizedSenderNumber = typeof senderNumber === "string"
+    ? senderNumber.replace(/[ -]/g, "")
+    : "";
+  const normalizedTransactionId = typeof transactionId === "string"
+    ? transactionId.trim().toUpperCase()
+    : "";
+  if (
+    !ObjectId.isValid(request.params.orderId) ||
+    !/^\+?[0-9]{8,15}$/.test(normalizedSenderNumber) ||
+    !/^[A-Z0-9]{6,32}$/.test(normalizedTransactionId)
+  ) {
+    return response.status(400).json({ message: "Enter a valid sender number and transaction ID." });
+  }
+  if (!/^\S+@\S+\.\S+$/.test(request.authUser.email)) {
+    return response.status(400).json({ message: "Your account needs a valid email address to verify this payment." });
+  }
+
+  try {
+    const orderId = new ObjectId(request.params.orderId);
+    const order = await orders.findOne({
+      _id: orderId,
+      customerUid: request.authUser.uid,
+      paymentMethod: "bkash",
+      paymentStatus: "pending",
+      stockReservationStatus: "reserved",
+    });
+    if (!order) {
+      return response.status(404).json({ message: "This bKash order is not awaiting payment details." });
+    }
+
+    const duplicateTransaction = await orders.findOne({
+      bkashTransactionId: normalizedTransactionId,
+      _id: { $ne: orderId },
+    });
+    if (duplicateTransaction) {
+      return response.status(409).json({ message: "This transaction ID has already been submitted for another order." });
+    }
+
+    const now = new Date();
+    const recentVerification = await bkashPaymentVerifications.findOne({
+      customerUid: request.authUser.uid,
+      createdAt: { $gt: new Date(now.getTime() - 60_000) },
+    });
+    if (recentVerification) {
+      return response.status(429).json({ message: "Wait a minute before requesting another verification code." });
+    }
+
+    const code = randomInt(0, 1_000_000).toString().padStart(6, "0");
+    const challenge = {
+      orderId,
+      customerUid: request.authUser.uid,
+      email: request.authUser.email.toLowerCase(),
+      senderNumber: normalizedSenderNumber,
+      transactionId: normalizedTransactionId,
+      codeHash: hashCode(code),
+      attempts: 0,
+      expiresAt: new Date(now.getTime() + otpLifetimeMs),
+      createdAt: now,
+    };
+    await bkashPaymentVerifications.replaceOne(
+      { orderId, customerUid: request.authUser.uid },
+      challenge,
+      { upsert: true },
+    );
+    try {
+      await createMailer().sendMail({
+        from: process.env.SMTP_FROM,
+        to: challenge.email,
+        subject: "Verify your PharmaCare bKash payment",
+        text: `Your 6-digit code to submit the bKash payment for order ${orderId.toString()} is ${code}. It expires in 10 minutes. PharmaCare staff will manually verify your payment after submission.`,
+        html: `<div style="font-family:Arial,sans-serif;color:#33232b;max-width:520px;margin:auto"><div style="background:#e2136e;padding:18px;color:#fff;font-size:22px;font-weight:700">bKash payment verification</div><div style="padding:20px"><p>Use this code to submit your payment details for PharmaCare order ${orderId.toString()}:</p><p style="font-size:30px;font-weight:700;letter-spacing:8px;color:#e2136e">${code}</p><p>This code expires in 10 minutes. Staff will manually verify the transaction after submission.</p></div></div>`,
+      });
+    } catch (mailError) {
+      await bkashPaymentVerifications.deleteOne({
+        orderId,
+        customerUid: request.authUser.uid,
+        createdAt: now,
+      });
+      throw mailError;
+    }
+
+    return response.json({ message: "A 6-digit verification code was sent to your registered email." });
+  } catch (error) {
+    console.error("bKash payment verification code request failed", error);
+    const configurationError = error.message?.startsWith("Email delivery is not configured");
+    return response.status(configurationError ? 503 : 500).json({
+      message: configurationError
+        ? error.message
+        : "Unable to send a payment verification code right now.",
+    });
+  }
+});
+
+app.post("/api/checkout/orders/:orderId/bkash/submit", authenticate, requireRoles("customer"), async (request, response) => {
+  const code = typeof request.body?.code === "string" ? request.body.code : "";
+  if (!ObjectId.isValid(request.params.orderId) || !/^\d{6}$/.test(code)) {
+    return response.status(400).json({ message: "Enter the 6-digit verification code." });
+  }
+
+  try {
+    const orderId = new ObjectId(request.params.orderId);
+    const alreadySubmittedOrder = await orders.findOne({
+      _id: orderId,
+      customerUid: request.authUser.uid,
+      paymentMethod: "bkash",
+      paymentStatus: "pending_verification",
+    });
+    if (alreadySubmittedOrder) {
+      return response.json({ orderId: orderId.toString(), paymentStatus: "pending_verification" });
+    }
+    const challenge = await bkashPaymentVerifications.findOne({
+      orderId,
+      customerUid: request.authUser.uid,
+    });
+    if (!challenge || challenge.expiresAt <= new Date()) {
+      if (challenge) await bkashPaymentVerifications.deleteOne({ _id: challenge._id });
+      return response.status(400).json({ message: "That code has expired. Request a new one." });
+    }
+    if (challenge.attempts >= maxOtpAttempts) {
+      await bkashPaymentVerifications.deleteOne({ _id: challenge._id });
+      return response.status(429).json({ message: "Too many incorrect attempts. Request a new code." });
+    }
+
+    const storedCodeHash = toBuffer(challenge.codeHash);
+    const submittedCodeHash = hashCode(code);
+    if (
+      storedCodeHash.length !== submittedCodeHash.length ||
+      !timingSafeEqual(storedCodeHash, submittedCodeHash)
+    ) {
+      const attempts = challenge.attempts + 1;
+      await bkashPaymentVerifications.updateOne(
+        { _id: challenge._id, attempts: challenge.attempts },
+        { $set: { attempts } },
+      );
+      return response.status(attempts >= maxOtpAttempts ? 429 : 400).json({
+        message: attempts >= maxOtpAttempts
+          ? "Too many incorrect attempts. Request a new code."
+          : "The verification code is incorrect.",
+      });
+    }
+
+    const order = await orders.findOne({
+      _id: orderId,
+      customerUid: request.authUser.uid,
+      paymentMethod: "bkash",
+      paymentStatus: "pending",
+      stockReservationStatus: "reserved",
+    });
+    if (!order) {
+      await bkashPaymentVerifications.deleteOne({ _id: challenge._id });
+      return response.status(409).json({ message: "This order is no longer awaiting bKash payment details." });
+    }
+
+    const result = await orders.updateOne(
+      {
+        _id: orderId,
+        customerUid: request.authUser.uid,
+        paymentMethod: "bkash",
+        paymentStatus: "pending",
+        stockReservationStatus: "reserved",
+      },
+      {
+        $set: {
+          paymentStatus: "pending_verification",
+          bkashSenderNumber: challenge.senderNumber,
+          bkashTransactionId: challenge.transactionId,
+          bkashSubmittedAmountMinor: order.totalMinor,
+          bkashSubmittedAt: new Date(),
+        },
+      },
+    );
+    if (result.modifiedCount !== 1) {
+      return response.status(409).json({ message: "This payment changed. Refresh your order and try again." });
+    }
+    await bkashPaymentVerifications.deleteOne({ _id: challenge._id });
+    return response.json({ orderId: orderId.toString(), paymentStatus: "pending_verification" });
+  } catch (error) {
+    if (error.code === 11000) {
+      return response.status(409).json({ message: "This transaction ID has already been submitted for another order." });
+    }
+    console.error("bKash payment submission failed", error);
+    return response.status(500).json({ message: "Unable to submit your payment details." });
   }
 });
 
@@ -1843,63 +2041,6 @@ app.post("/api/checkout/orders/:orderId/cancel", authenticate, requireRoles("cus
   } catch (error) {
     console.error("Checkout cancellation failed", error);
     return response.status(502).json({ message: "Unable to cancel this checkout right now." });
-  }
-});
-
-app.get("/api/checkout/bkash/callback/:orderId", async (request, response) => {
-  const { paymentID, status } = request.query;
-  const orderId = request.params.orderId;
-  if (typeof paymentID !== "string" || typeof status !== "string" || !ObjectId.isValid(orderId)) {
-    return response.status(400).send("Invalid bKash callback.");
-  }
-  try {
-    const order = await orders.findOne({
-      _id: new ObjectId(orderId),
-      paymentMethod: "bkash",
-      bkashPaymentId: paymentID,
-    });
-    if (!order) return response.status(404).send("Order not found.");
-    if (order.paymentStatus === "paid") {
-      return response.redirect(303, makePaymentReturnUrl(orderId, "success"));
-    }
-    if (status !== "success") {
-      await cancelPendingOrder(order);
-      return response.redirect(303, makePaymentReturnUrl(orderId, "cancelled"));
-    }
-
-    const result = await bkashRequest("payment/execute", { paymentId: paymentID });
-    const amountMinor = toMinorUnitsBDT(result.amount);
-    if (
-      result.transactionStatus !== "Completed" ||
-      result.currency !== "BDT" ||
-      amountMinor !== order.totalMinor ||
-      result.merchantInvoiceNumber !== orderId
-    ) {
-      throw new Error("bKash payment verification did not match the order.");
-    }
-    const paidUpdate = await orders.updateOne(
-      { _id: order._id, paymentStatus: "pending", stockReservationStatus: "reserved" },
-      {
-        $set: {
-          status: "placed",
-          paymentStatus: "paid",
-          fulfillmentStatus: "pending",
-          stockReservationStatus: "committed",
-          bkashTransactionId: result.trxId,
-          paidAt: new Date(),
-        },
-      },
-    );
-    if (paidUpdate.modifiedCount !== 1) {
-      const currentOrder = await orders.findOne({ _id: order._id });
-      if (currentOrder?.paymentStatus !== "paid") {
-        throw new Error("The bKash order is no longer awaiting payment.");
-      }
-    }
-    return response.redirect(303, makePaymentReturnUrl(orderId, "success"));
-  } catch (error) {
-    console.error("bKash payment callback failed", error);
-    return response.redirect(303, makePaymentReturnUrl(orderId, "failed"));
   }
 });
 
@@ -2134,10 +2275,17 @@ const initializeDatabase = () => {
       await mongoClient.connect();
       await verifications.createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 });
       await verifications.createIndex({ email: 1 }, { unique: true });
+      await bkashPaymentVerifications.createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 });
+      await bkashPaymentVerifications.createIndex({ orderId: 1, customerUid: 1 }, { unique: true });
+      await bkashPaymentVerifications.createIndex({ customerUid: 1, createdAt: -1 });
       await coupons.createIndex({ code: 1 }, { unique: true });
       await staffMembers.createIndex({ email: 1 }, { unique: true });
       await orders.createIndex({ createdAt: -1 });
       await orders.createIndex({ customerUid: 1, createdAt: -1 });
+      await orders.createIndex(
+        { bkashTransactionId: 1 },
+        { unique: true, partialFilterExpression: { bkashTransactionId: { $type: "string" } } },
+      );
       await orders.createIndex(
         { customerUid: 1, idempotencyKey: 1 },
         { unique: true, partialFilterExpression: { idempotencyKey: { $type: "string" } } },

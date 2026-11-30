@@ -32,5 +32,7 @@ test("staff can advance fulfillment only when payment is due or verified", () =>
   assert.equal(getNextFulfillmentStatus("processing", "paid"), "ready");
   assert.equal(getNextFulfillmentStatus("ready", "due"), "completed");
   assert.equal(getNextFulfillmentStatus("pending", "pending"), null);
+  assert.equal(getNextFulfillmentStatus("pending", "pending_verification"), null);
+  assert.equal(getNextFulfillmentStatus("pending", "rejected"), null);
   assert.equal(getNextFulfillmentStatus("completed", "paid"), null);
 });
