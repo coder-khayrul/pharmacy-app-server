@@ -12,7 +12,6 @@ import nodemailer from "nodemailer";
 import Stripe from "stripe";
 import {
   convertBdtMinorToUsdCents,
-  calculateCartDiscountMinor,
   isStripeBdtUnsupportedError,
   isValidBdtUsdRate,
   isVerifiedStripePayment,
@@ -20,9 +19,24 @@ import {
   toSafeMinorUnitsTotal,
 } from "./checkout-money.js";
 import {
+  calculateBestCartDiscounts,
+  normalizeCouponCode,
+  normalizeCouponDefinition,
+} from "./coupons.js";
+import {
   processStripeWebhookEventOnce,
   verifyStripeWebhookEvent,
 } from "./stripe-webhooks.js";
+import {
+  normalizeCustomerCart,
+  normalizeCustomerWishlist,
+} from "./customer-state.js";
+import {
+  getLocalDayStart,
+  getMedicineExpiryDate,
+  getNextFulfillmentStatus,
+  isMedicineExpiringWithinDays,
+} from "./staff-operations.js";
 
 dotenv.config();
 
@@ -48,8 +62,10 @@ const mongoClient = new MongoClient(process.env.MONGODB_URI);
 const databaseName = process.env.MONGODB_DB?.trim() || "pharmacyadmin";
 const database = mongoClient.db(databaseName);
 const verifications = database.collection("signupVerifications");
+const userProfiles = database.collection("users");
 const medicines = database.collection("medicines");
 const orders = database.collection("customerOrders");
+const coupons = database.collection("coupons");
 const stripeWebhookEvents = database.collection("stripeWebhookEvents");
 let databaseInitialization;
 const otpLifetimeMs = 10 * 60 * 1000;
@@ -128,7 +144,16 @@ const createStripeCheckoutSession = async (order, currencyMode) => {
         },
         quantity: 1,
       }]
-    : order.items.map((item) => ({
+    : order.discountMinor > 0
+      ? [{
+          price_data: {
+            currency,
+            product_data: { name: `PharmaCare order ${order._id.toString()}` },
+            unit_amount: amountMinor,
+          },
+          quantity: 1,
+        }]
+      : order.items.map((item) => ({
         price_data: {
           currency,
           product_data: { name: item.name },
@@ -168,6 +193,24 @@ const getMedicinePriceMinor = (medicine) => {
   }
   return null;
 };
+const toStaffOrderResponse = (order) => ({
+  id: order._id.toString(),
+  orderNumber: `PC-${order._id.toString().slice(-8).toUpperCase()}`,
+  status: order.status,
+  fulfillmentStatus: order.fulfillmentStatus || "pending",
+  paymentMethod: order.paymentMethod,
+  paymentStatus: order.paymentStatus,
+  customer: {
+    name: order.customer?.name || "Customer",
+    phone: order.customer?.phone || "",
+  },
+  items: order.items.map((item) => ({
+    name: item.name,
+    quantity: item.quantity,
+  })),
+  total: order.totalMinor / 100,
+  createdAt: order.createdAt.toISOString(),
+});
 const restoreInventoryItems = async (items) => {
   for (const item of items) {
     await medicines.updateOne(
@@ -372,6 +415,27 @@ const roleForEmail = (email) => {
   return "customer";
 };
 const validRoles = new Set(["customer", "staff", "admin"]);
+const syncUserProfile = async ({ uid, email, name, role }) => {
+  const now = new Date();
+  await userProfiles.updateOne(
+    { _id: uid },
+    {
+      $set: {
+        uid,
+        email: normalizeEmail(email || ""),
+        name: typeof name === "string" ? name.trim().slice(0, 100) : "",
+        role,
+        updatedAt: now,
+      },
+      $setOnInsert: {
+        createdAt: now,
+        cart: {},
+        wishlist: [],
+      },
+    },
+    { upsert: true },
+  );
+};
 const authenticate = async (request, response, next) => {
   const idToken = request.headers.authorization?.replace(/^Bearer\s+/i, "");
   if (!idToken) return response.status(401).json({ message: "Sign in to continue." });
@@ -385,6 +449,7 @@ const authenticate = async (request, response, next) => {
     request.authUser = {
       uid: decodedToken.uid,
       email: decodedToken.email || "",
+      name: typeof decodedToken.name === "string" ? decodedToken.name : "",
       role: isProvisionedAccount ? roleForEmail((decodedToken.email || "").toLowerCase()) : "customer",
     };
     return next();
@@ -407,6 +472,16 @@ const requireRoles = (...roles) => (request, response, next) => {
   }
   return next();
 };
+const toCouponResponse = (coupon) => ({
+  id: coupon._id.toString(),
+  code: coupon.code,
+  discountType: coupon.discountType,
+  value: coupon.discountType === "percentage"
+    ? coupon.discountPercent
+    : coupon.discountAmountMinor / 100,
+  active: coupon.active === true,
+  createdAt: coupon.createdAt.toISOString(),
+});
 const hashCode = (code) => createHash("sha256").update(code).digest();
 const toBuffer = (value) => {
   if (Buffer.isBuffer(value)) return value;
@@ -453,15 +528,80 @@ const createMailer = () => {
 app.get("/api/health", (_request, response) => response.json({ ok: true }));
 app.get("/", (_request, response) => response.json({ ok: true, service: "PharmaCare API" }));
 
-app.get("/api/auth/me", authenticate, (request, response) => {
-  return response.json({ uid: request.authUser.uid, role: request.authUser.role });
+app.get("/api/auth/me", authenticate, async (request, response) => {
+  try {
+    await syncUserProfile(request.authUser);
+    return response.json({ uid: request.authUser.uid, role: request.authUser.role });
+  } catch (error) {
+    console.error("User profile synchronization failed", error);
+    return response.status(500).json({ message: "Unable to load your account profile." });
+  }
+});
+
+app.get("/api/customer/state", authenticate, async (request, response) => {
+  try {
+    await syncUserProfile(request.authUser);
+    const profile = await userProfiles.findOne(
+      { _id: request.authUser.uid },
+      { projection: { cart: 1, wishlist: 1 } },
+    );
+    return response.json({
+      cart: normalizeCustomerCart(profile?.cart) || {},
+      wishlist: normalizeCustomerWishlist(profile?.wishlist) || [],
+    });
+  } catch (error) {
+    console.error("Customer state load failed", error);
+    return response.status(500).json({ message: "Unable to load your saved cart and wishlist." });
+  }
+});
+
+app.put("/api/customer/state/cart", authenticate, async (request, response) => {
+  const cart = normalizeCustomerCart(request.body?.cart);
+  if (!cart) return response.status(400).json({ message: "The cart contains invalid products or quantities." });
+  try {
+    await syncUserProfile(request.authUser);
+    await userProfiles.updateOne(
+      { _id: request.authUser.uid },
+      { $set: { cart, updatedAt: new Date() } },
+    );
+    return response.json({ saved: true });
+  } catch (error) {
+    console.error("Customer cart save failed", error);
+    return response.status(500).json({ message: "Unable to save your cart." });
+  }
+});
+
+app.put("/api/customer/state/wishlist", authenticate, async (request, response) => {
+  const wishlist = normalizeCustomerWishlist(request.body?.wishlist);
+  if (!wishlist) return response.status(400).json({ message: "The wishlist contains invalid products." });
+  try {
+    await syncUserProfile(request.authUser);
+    await userProfiles.updateOne(
+      { _id: request.authUser.uid },
+      { $set: { wishlist, updatedAt: new Date() } },
+    );
+    return response.json({ saved: true });
+  } catch (error) {
+    console.error("Customer wishlist save failed", error);
+    return response.status(500).json({ message: "Unable to save your wishlist." });
+  }
 });
 
 app.get("/api/medicines", authenticate, requireRoles("admin", "staff"), async (_request, response) => {
   try {
     const records = await medicines
       .find({ isActive: { $ne: false } })
-      .project({ name: 1, currentStock: 1, reorderLevel: 1 })
+      .project({
+        name: 1,
+        currentStock: 1,
+        reorderLevel: 1,
+        expiryDate: 1,
+        expiry_date: 1,
+        expirationDate: 1,
+        expiration_date: 1,
+        expiresAt: 1,
+        expiry: 1,
+      })
       .sort({ name: 1 })
       .toArray();
     const inventory = records.map((medicine) => {
@@ -480,6 +620,7 @@ app.get("/api/medicines", authenticate, requireRoles("admin", "staff"), async (_
         name: medicine.name,
         currentStock: medicine.currentStock,
         reorderLevel: medicine.reorderLevel,
+        expiryDate: getMedicineExpiryDate(medicine)?.toISOString() || null,
       };
     });
 
@@ -487,6 +628,257 @@ app.get("/api/medicines", authenticate, requireRoles("admin", "staff"), async (_
   } catch (error) {
     console.error("Medicine inventory request failed", error);
     return response.status(500).json({ message: "Unable to load medicine inventory." });
+  }
+});
+
+app.get("/api/staff/overview", authenticate, requireRoles("admin", "staff"), async (request, response) => {
+  const timezoneOffsetMinutes = request.query.timezoneOffsetMinutes === undefined
+    ? 0
+    : Number(request.query.timezoneOffsetMinutes);
+  const now = new Date();
+  const dayStart = getLocalDayStart(now, timezoneOffsetMinutes);
+  if (!dayStart) {
+    return response.status(400).json({ message: "The dashboard timezone offset is invalid." });
+  }
+  try {
+    const [todayOrders, pendingOrders, medicineRecords] = await Promise.all([
+      orders.countDocuments({ createdAt: { $gte: dayStart } }),
+      orders.countDocuments({
+        status: { $ne: "cancelled" },
+        paymentStatus: { $nin: ["cancelled", "failed"] },
+        fulfillmentStatus: { $nin: ["completed", "cancelled"] },
+      }),
+      medicines.find({ isActive: { $ne: false } })
+        .project({
+          currentStock: 1,
+          reorderLevel: 1,
+          expiryDate: 1,
+          expiry_date: 1,
+          expirationDate: 1,
+          expiration_date: 1,
+          expiresAt: 1,
+          expiry: 1,
+        })
+        .toArray(),
+    ]);
+    const lowStockMedicines = medicineRecords.filter((medicine) =>
+      Number.isFinite(medicine.currentStock) &&
+      Number.isFinite(medicine.reorderLevel) &&
+      medicine.currentStock <= medicine.reorderLevel).length;
+    const expiringMedicines = medicineRecords.filter((medicine) =>
+      isMedicineExpiringWithinDays(medicine, now)).length;
+    return response.json({
+      todayOrders,
+      pendingOrders,
+      lowStockMedicines,
+      expiringMedicines,
+    });
+  } catch (error) {
+    console.error("Staff dashboard overview request failed", error);
+    return response.status(500).json({ message: "Unable to load the staff dashboard overview." });
+  }
+});
+
+app.get("/api/staff/orders", authenticate, requireRoles("admin", "staff"), async (request, response) => {
+  const limit = request.query.limit === undefined ? 30 : Number(request.query.limit);
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) {
+    return response.status(400).json({ message: "The order list limit must be between 1 and 100." });
+  }
+  const paymentOnly = request.query.paymentOnly === "true";
+  const filter = paymentOnly ? { paymentStatus: { $in: ["due", "pending"] } } : {};
+  try {
+    const records = await orders.find(filter)
+      .sort({ createdAt: -1 })
+      .limit(limit)
+      .toArray();
+    return response.json({ orders: records.map(toStaffOrderResponse) });
+  } catch (error) {
+    console.error("Staff order list request failed", error);
+    return response.status(500).json({ message: "Unable to load customer orders." });
+  }
+});
+
+app.patch("/api/staff/medicines/:medicineId/stock", authenticate, requireRoles("admin", "staff"), async (request, response) => {
+  const { expectedStock, currentStock } = request.body || {};
+  if (
+    !ObjectId.isValid(request.params.medicineId) ||
+    !Number.isSafeInteger(expectedStock) ||
+    expectedStock < 0 ||
+    !Number.isSafeInteger(currentStock) ||
+    currentStock < 0 ||
+    expectedStock > 1_000_000_000 ||
+    currentStock > 1_000_000_000
+  ) {
+    return response.status(400).json({ message: "Enter a valid medicine and stock quantity." });
+  }
+  try {
+    const medicineId = new ObjectId(request.params.medicineId);
+    const result = await medicines.updateOne(
+      { _id: medicineId, isActive: { $ne: false }, currentStock: expectedStock },
+      {
+        $set: {
+          currentStock,
+          stockUpdatedAt: new Date(),
+          stockUpdatedBy: request.authUser.uid,
+        },
+      },
+    );
+    if (result.matchedCount !== 1) {
+      const currentMedicine = await medicines.findOne({ _id: medicineId, isActive: { $ne: false } });
+      if (!currentMedicine) return response.status(404).json({ message: "Medicine not found." });
+      return response.status(409).json({ message: "Stock changed. Refresh the inventory and try again." });
+    }
+    const medicine = await medicines.findOne({ _id: medicineId });
+    return response.json({
+      medicine: {
+        id: medicine._id.toString(),
+        name: medicine.name,
+        currentStock: medicine.currentStock,
+        reorderLevel: medicine.reorderLevel,
+        expiryDate: getMedicineExpiryDate(medicine)?.toISOString() || null,
+      },
+    });
+  } catch (error) {
+    console.error("Staff medicine stock update failed", error);
+    return response.status(500).json({ message: "Unable to update medicine stock." });
+  }
+});
+
+app.patch("/api/staff/orders/:orderId/fulfillment", authenticate, requireRoles("admin", "staff"), async (request, response) => {
+  const { fulfillmentStatus } = request.body || {};
+  if (!ObjectId.isValid(request.params.orderId) ||
+    !["processing", "ready", "completed"].includes(fulfillmentStatus)) {
+    return response.status(400).json({ message: "Provide a valid order and fulfillment status." });
+  }
+  try {
+    const orderId = new ObjectId(request.params.orderId);
+    const order = await orders.findOne({ _id: orderId });
+    if (!order) return response.status(404).json({ message: "Order not found." });
+    const currentStatus = order.fulfillmentStatus || "pending";
+    if (getNextFulfillmentStatus(currentStatus, order.paymentStatus) !== fulfillmentStatus) {
+      return response.status(409).json({
+        message: order.paymentStatus === "pending"
+          ? "Verify payment before processing this order."
+          : "This order cannot move to that fulfillment status.",
+      });
+    }
+    const result = await orders.updateOne(
+      { _id: orderId, fulfillmentStatus: currentStatus, paymentStatus: order.paymentStatus },
+      {
+        $set: {
+          fulfillmentStatus,
+          fulfillmentUpdatedAt: new Date(),
+          fulfillmentUpdatedBy: request.authUser.uid,
+        },
+      },
+    );
+    if (result.matchedCount !== 1) {
+      return response.status(409).json({ message: "This order changed. Refresh and try again." });
+    }
+    const updatedOrder = await orders.findOne({ _id: orderId });
+    return response.json({ order: toStaffOrderResponse(updatedOrder) });
+  } catch (error) {
+    console.error("Staff order fulfillment update failed", error);
+    return response.status(500).json({ message: "Unable to update order fulfillment." });
+  }
+});
+
+app.patch("/api/staff/orders/:orderId/payment", authenticate, requireRoles("admin", "staff"), async (request, response) => {
+  if (!ObjectId.isValid(request.params.orderId) || request.body?.verifyCashPayment !== true) {
+    return response.status(400).json({ message: "Provide a valid cash payment verification request." });
+  }
+  try {
+    const orderId = new ObjectId(request.params.orderId);
+    const order = await orders.findOne({ _id: orderId });
+    if (!order) return response.status(404).json({ message: "Order not found." });
+    if (order.paymentMethod !== "cash") {
+      return response.status(409).json({ message: "Online payment status can only be confirmed by its payment provider." });
+    }
+    if (order.paymentStatus === "paid") {
+      return response.json({ order: toStaffOrderResponse(order) });
+    }
+    if (order.paymentStatus !== "due") {
+      return response.status(409).json({ message: "This cash order is not awaiting payment." });
+    }
+    const result = await orders.updateOne(
+      { _id: orderId, paymentMethod: "cash", paymentStatus: "due" },
+      {
+        $set: {
+          paymentStatus: "paid",
+          paidAt: new Date(),
+          paymentVerifiedAt: new Date(),
+          paymentVerifiedBy: request.authUser.uid,
+        },
+      },
+    );
+    if (result.matchedCount !== 1) {
+      return response.status(409).json({ message: "This payment changed. Refresh and try again." });
+    }
+    const updatedOrder = await orders.findOne({ _id: orderId });
+    return response.json({ order: toStaffOrderResponse(updatedOrder) });
+  } catch (error) {
+    console.error("Staff cash payment verification failed", error);
+    return response.status(500).json({ message: "Unable to verify this cash payment." });
+  }
+});
+
+app.get("/api/admin/coupons", authenticate, requireRoles("admin"), async (_request, response) => {
+  try {
+    const records = await coupons.find({}).sort({ createdAt: -1 }).toArray();
+    return response.json({ coupons: records.map(toCouponResponse) });
+  } catch (error) {
+    console.error("Admin coupon list request failed", error);
+    return response.status(500).json({ message: "Unable to load coupons." });
+  }
+});
+
+app.post("/api/admin/coupons", authenticate, requireRoles("admin"), async (request, response) => {
+  const definition = normalizeCouponDefinition(request.body || {});
+  if (!definition) {
+    return response.status(400).json({
+      message: "Enter a valid coupon code and a percentage from 1–100 or fixed amount greater than ৳0.",
+    });
+  }
+  const now = new Date();
+  const coupon = {
+    ...definition,
+    active: true,
+    createdBy: request.authUser.uid,
+    createdAt: now,
+    updatedAt: now,
+  };
+  try {
+    const result = await coupons.insertOne(coupon);
+    return response.status(201).json({
+      coupon: toCouponResponse({ ...coupon, _id: result.insertedId }),
+    });
+  } catch (error) {
+    if (error?.code === 11000) {
+      return response.status(409).json({ message: "A coupon with this code already exists." });
+    }
+    console.error("Admin coupon creation failed", error);
+    return response.status(500).json({ message: "Unable to create coupon." });
+  }
+});
+
+app.patch("/api/admin/coupons/:couponId/active", authenticate, requireRoles("admin"), async (request, response) => {
+  if (!ObjectId.isValid(request.params.couponId) || typeof request.body?.active !== "boolean") {
+    return response.status(400).json({ message: "Provide a valid coupon and active status." });
+  }
+  try {
+    const couponId = new ObjectId(request.params.couponId);
+    const result = await coupons.updateOne(
+      { _id: couponId },
+      { $set: { active: request.body.active, updatedAt: new Date() } },
+    );
+    if (result.matchedCount !== 1) {
+      return response.status(404).json({ message: "Coupon not found." });
+    }
+    const coupon = await coupons.findOne({ _id: couponId });
+    return response.json({ coupon: toCouponResponse(coupon) });
+  } catch (error) {
+    console.error("Admin coupon status update failed", error);
+    return response.status(500).json({ message: "Unable to update coupon status." });
   }
 });
 
@@ -529,9 +921,46 @@ app.get("/api/checkout/payment-options", (_request, response) => {
   });
 });
 
+app.post("/api/checkout/coupons/validate", authenticate, requireRoles("customer"), async (request, response) => {
+  const code = normalizeCouponCode(request.body?.code);
+  const subtotalMinor = request.body?.subtotalMinor;
+  if (!code || !Number.isSafeInteger(subtotalMinor) || subtotalMinor < 1) {
+    return response.status(400).json({ message: "Enter a coupon code and add items to your cart first." });
+  }
+  try {
+    const coupon = await coupons.findOne({ code, active: true });
+    if (!coupon) {
+      return response.status(400).json({ message: "This coupon code is invalid or inactive." });
+    }
+    const discounts = calculateBestCartDiscounts(subtotalMinor, coupon);
+    if (!discounts) {
+      throw new Error(`Coupon ${coupon._id} has an invalid discount configuration.`);
+    }
+    return response.json({
+      code: coupon.code,
+      discountType: coupon.discountType,
+      value: coupon.discountType === "percentage"
+        ? coupon.discountPercent
+        : coupon.discountAmountMinor / 100,
+      ...discounts,
+    });
+  } catch (error) {
+    console.error("Customer coupon validation failed", error);
+    return response.status(500).json({ message: "Unable to validate this coupon right now." });
+  }
+});
+
 app.post("/api/checkout/orders", authenticate, requireRoles("customer"), async (request, response) => {
   try {
-    const { items, paymentMethod, customer, idempotencyKey } = request.body || {};
+    const { items, paymentMethod, customer, idempotencyKey, couponCode } = request.body || {};
+    const hasCouponCode = typeof couponCode === "string" && couponCode.trim().length > 0;
+    const normalizedCouponCode = hasCouponCode ? normalizeCouponCode(couponCode) : null;
+    if (
+      (couponCode !== undefined && couponCode !== null && typeof couponCode !== "string") ||
+      (hasCouponCode && !normalizedCouponCode)
+    ) {
+      return response.status(400).json({ message: "The coupon code is invalid." });
+    }
     if (typeof idempotencyKey !== "string" || !/^[a-zA-Z0-9_-]{16,100}$/.test(idempotencyKey)) {
       return response.status(400).json({ message: "Refresh checkout and try again with a valid request key." });
     }
@@ -576,6 +1005,7 @@ app.post("/api/checkout/orders", authenticate, requireRoles("customer"), async (
 
     const fingerprint = createHash("sha256").update(JSON.stringify({
       paymentMethod,
+      couponCode: normalizedCouponCode,
       customer: {
         name: customer.name.trim(),
         phone: customer.phone.trim(),
@@ -639,11 +1069,28 @@ app.post("/api/checkout/orders", authenticate, requireRoles("customer"), async (
     if (subtotalMinor === null) {
       return response.status(400).json({ message: "The order total is invalid." });
     }
-    const discountMinor = calculateCartDiscountMinor(subtotalMinor);
-    if (discountMinor === null) {
+    const coupon = normalizedCouponCode
+      ? await coupons.findOne({ code: normalizedCouponCode, active: true })
+      : null;
+    if (normalizedCouponCode && !coupon) {
+      return response.status(400).json({ message: "This coupon code is invalid or inactive." });
+    }
+    const discounts = calculateBestCartDiscounts(subtotalMinor, coupon);
+    if (!discounts) {
       return response.status(400).json({ message: "The order discount is invalid." });
     }
-    const totalMinor = subtotalMinor - discountMinor;
+    const {
+      automaticDiscountMinor,
+      couponDiscountMinor,
+      discountMinor,
+      discountSource,
+      totalMinor,
+    } = discounts;
+    if (totalMinor === 0 && paymentMethod !== "cash") {
+      return response.status(400).json({
+        message: "This coupon covers the full order. Select cash on delivery to place it without online payment.",
+      });
+    }
     if (paymentMethod === "bkash" && !isBkashConfigured()) {
       return response.status(503).json({ message: "bKash sandbox payments are not configured on the server." });
     }
@@ -667,10 +1114,14 @@ app.post("/api/checkout/orders", authenticate, requireRoles("customer"), async (
       items: itemsForOrder,
       subtotalMinor,
       discountMinor,
+      automaticDiscountMinor,
+      couponCode: normalizedCouponCode,
+      couponDiscountMinor,
+      discountSource,
       totalMinor,
       currency: "BDT",
       paymentMethod,
-      paymentStatus: paymentMethod === "cash" ? "due" : "pending",
+      paymentStatus: paymentMethod === "cash" ? (totalMinor === 0 ? "paid" : "due") : "pending",
       status: paymentMethod === "cash" ? "placed" : "awaiting_payment",
       fulfillmentStatus: paymentMethod === "cash" ? "pending" : "not_started",
       stockReservationStatus: "reserved",
@@ -805,6 +1256,51 @@ app.post("/api/checkout/orders", authenticate, requireRoles("customer"), async (
   }
 });
 
+const toCustomerOrderResponse = (order) => ({
+  id: order._id.toString(),
+  status: order.status,
+  fulfillmentStatus: order.fulfillmentStatus || "pending",
+  paymentMethod: order.paymentMethod,
+  paymentStatus: order.paymentStatus,
+  subtotal: (order.subtotalMinor ?? order.totalMinor) / 100,
+  discount: (order.discountMinor ?? 0) / 100,
+  couponCode: order.couponCode || undefined,
+  discountSource: order.discountSource || undefined,
+  total: order.totalMinor / 100,
+  currency: order.currency,
+  paymentCurrency: order.stripeCurrency || order.currency.toLowerCase(),
+  paymentAmountMinor: order.stripeAmountMinor || order.totalMinor,
+  currencyQuote: order.currencyQuote || undefined,
+  items: order.items.map((item) => ({
+    name: item.name,
+    quantity: item.quantity,
+    unitPrice: item.unitPriceMinor / 100,
+  })),
+  createdAt: order.createdAt.toISOString(),
+});
+
+app.get("/api/checkout/orders", authenticate, requireRoles("customer"), async (request, response) => {
+  const page = typeof request.query.page === "string" ? Number(request.query.page) : 0;
+  const pageSize = 50;
+  if (!Number.isSafeInteger(page) || page < 0 || page > Math.floor(Number.MAX_SAFE_INTEGER / pageSize)) {
+    return response.status(400).json({ message: "The order history page is invalid." });
+  }
+  try {
+    const customerOrders = await orders.find({ customerUid: request.authUser.uid })
+      .sort({ createdAt: -1 })
+      .skip(page * pageSize)
+      .limit(pageSize)
+      .toArray();
+    return response.json({
+      orders: customerOrders.map(toCustomerOrderResponse),
+      hasMore: customerOrders.length === pageSize,
+    });
+  } catch (error) {
+    console.error("Customer order history lookup failed", error);
+    return response.status(500).json({ message: "Unable to load your order history." });
+  }
+});
+
 app.get("/api/checkout/orders/:orderId", authenticate, requireRoles("customer"), async (request, response) => {
   if (!ObjectId.isValid(request.params.orderId)) {
     return response.status(400).json({ message: "The order ID is invalid." });
@@ -817,24 +1313,14 @@ app.get("/api/checkout/orders/:orderId", authenticate, requireRoles("customer"),
     if (!order) return response.status(404).json({ message: "Order not found." });
     return response.json({
       order: {
-        id: order._id.toString(),
-        status: order.status,
-        fulfillmentStatus: order.fulfillmentStatus || "pending",
-        paymentMethod: order.paymentMethod,
-        paymentStatus: order.paymentStatus,
-        subtotal: (order.subtotalMinor ?? order.totalMinor) / 100,
-        discount: (order.discountMinor ?? 0) / 100,
-        total: order.totalMinor / 100,
-        currency: order.currency,
-        paymentCurrency: order.stripeCurrency || order.currency.toLowerCase(),
-        paymentAmountMinor: order.stripeAmountMinor || order.totalMinor,
-        currencyQuote: order.currencyQuote || undefined,
-        items: order.items.map((item) => ({
-          name: item.name,
-          quantity: item.quantity,
-          unitPrice: item.unitPriceMinor / 100,
-        })),
-        createdAt: order.createdAt.toISOString(),
+        ...toCustomerOrderResponse(order),
+        customer: order.customer
+          ? {
+              name: order.customer.name,
+              phone: order.customer.phone,
+              address: order.customer.address,
+            }
+          : undefined,
       },
     });
   } catch (error) {
@@ -1176,6 +1662,12 @@ app.post("/api/auth/signup/complete", async (request, response) => {
       emailOtpVerified: true,
       role,
     });
+    await syncUserProfile({
+      uid: user.uid,
+      email: verification.email,
+      name: user.displayName || verification.name,
+      role,
+    });
     return response.json({ message: "Your email is verified and your account is ready.", role });
   } catch (error) {
     console.error("Signup completion failed", error);
@@ -1216,6 +1708,7 @@ const initializeDatabase = () => {
       await mongoClient.connect();
       await verifications.createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 });
       await verifications.createIndex({ email: 1 }, { unique: true });
+      await coupons.createIndex({ code: 1 }, { unique: true });
       await orders.createIndex({ customerUid: 1, createdAt: -1 });
       await orders.createIndex(
         { customerUid: 1, idempotencyKey: 1 },
