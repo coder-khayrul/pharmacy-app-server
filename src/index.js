@@ -24,6 +24,12 @@ import {
   normalizeCouponDefinition,
 } from "./coupons.js";
 import {
+  getLocalDateKey,
+  getTimezoneLabel,
+  normalizeAdminMedicine,
+  resolveRoleForEmail,
+} from "./admin-operations.js";
+import {
   processStripeWebhookEventOnce,
   verifyStripeWebhookEvent,
 } from "./stripe-webhooks.js";
@@ -66,6 +72,7 @@ const userProfiles = database.collection("users");
 const medicines = database.collection("medicines");
 const orders = database.collection("customerOrders");
 const coupons = database.collection("coupons");
+const staffMembers = database.collection("staffMembers");
 const stripeWebhookEvents = database.collection("stripeWebhookEvents");
 let databaseInitialization;
 const otpLifetimeMs = 10 * 60 * 1000;
@@ -409,10 +416,10 @@ app.post("/api/checkout/stripe/webhook", express.raw({ type: "application/json" 
 app.use(express.json({ limit: "16kb" }));
 
 const normalizeEmail = (email) => email.trim().toLowerCase();
-const roleForEmail = (email) => {
+const roleForEmail = async (email) => {
   if (adminEmails.has(email)) return "admin";
-  if (staffEmails.has(email)) return "staff";
-  return "customer";
+  const staffMember = await staffMembers.findOne({ email });
+  return resolveRoleForEmail(email, { adminEmails, staffEmails, staffMember });
 };
 const validRoles = new Set(["customer", "staff", "admin"]);
 const syncUserProfile = async ({ uid, email, name, role }) => {
@@ -450,7 +457,9 @@ const authenticate = async (request, response, next) => {
       uid: decodedToken.uid,
       email: decodedToken.email || "",
       name: typeof decodedToken.name === "string" ? decodedToken.name : "",
-      role: isProvisionedAccount ? roleForEmail((decodedToken.email || "").toLowerCase()) : "customer",
+      role: isProvisionedAccount
+        ? await roleForEmail((decodedToken.email || "").toLowerCase())
+        : "customer",
     };
     return next();
   } catch (error) {
@@ -819,6 +828,347 @@ app.patch("/api/staff/orders/:orderId/payment", authenticate, requireRoles("admi
   } catch (error) {
     console.error("Staff cash payment verification failed", error);
     return response.status(500).json({ message: "Unable to verify this cash payment." });
+  }
+});
+
+const toAdminMedicineResponse = (medicine) => {
+  const priceMinor = getMedicinePriceMinor(medicine);
+  return {
+    id: medicine._id.toString(),
+    name: medicine.name,
+    currentStock: medicine.currentStock,
+    reorderLevel: medicine.reorderLevel,
+    expiryDate: getMedicineExpiryDate(medicine)?.toISOString() || null,
+    price: priceMinor === null ? null : priceMinor / 100,
+    active: medicine.isActive !== false,
+  };
+};
+const listAdminStaffMembers = async () => {
+  const records = (await staffMembers.find({}).sort({ email: 1 }).toArray())
+    .filter((record) => !adminEmails.has(record.email));
+  const membersByEmail = new Map(records.map((record) => [
+    record.email,
+    {
+      id: record.email,
+      email: record.email,
+      name: record.name || "",
+      active: record.active === true,
+      source: "managed",
+    },
+  ]));
+  for (const email of staffEmails) {
+    if (!adminEmails.has(email) && !membersByEmail.has(email)) {
+      membersByEmail.set(email, {
+        id: email,
+        email,
+        name: "",
+        active: true,
+        source: "configuration",
+      });
+    }
+  }
+  return [...membersByEmail.values()].sort((first, second) =>
+    Number(second.active) - Number(first.active) || first.email.localeCompare(second.email));
+};
+app.get("/api/admin/overview", authenticate, requireRoles("admin"), async (request, response) => {
+  const timezoneOffsetMinutes = request.query.timezoneOffsetMinutes === undefined
+    ? 0
+    : Number(request.query.timezoneOffsetMinutes);
+  const now = new Date();
+  const dayStart = getLocalDayStart(now, timezoneOffsetMinutes);
+  if (!dayStart) {
+    return response.status(400).json({ message: "The dashboard timezone offset is invalid." });
+  }
+  try {
+    const [totalMedicines, staffList, medicineRecords, salesSummary, recentOrders] = await Promise.all([
+      medicines.countDocuments({ isActive: { $ne: false } }),
+      listAdminStaffMembers(),
+      medicines.find({ isActive: { $ne: false } })
+        .project({
+          currentStock: 1,
+          reorderLevel: 1,
+          expiryDate: 1,
+          expiry_date: 1,
+          expirationDate: 1,
+          expiration_date: 1,
+          expiresAt: 1,
+          expiry: 1,
+        })
+        .toArray(),
+      orders.aggregate([
+        { $match: { createdAt: { $gte: dayStart } } },
+        {
+          $group: {
+            _id: null,
+            todayOrders: { $sum: 1 },
+            todaySalesMinor: {
+              $sum: {
+                $cond: [
+                  { $eq: ["$paymentStatus", "paid"] },
+                  { $ifNull: ["$totalMinor", 0] },
+                  0,
+                ],
+              },
+            },
+          },
+        },
+      ]).next(),
+      orders.find({}).sort({ createdAt: -1 }).limit(2).toArray(),
+    ]);
+    const lowStockMedicines = medicineRecords.filter((medicine) =>
+      Number.isFinite(medicine.currentStock) &&
+      Number.isFinite(medicine.reorderLevel) &&
+      medicine.currentStock <= medicine.reorderLevel).length;
+    const expiringMedicines = medicineRecords.filter((medicine) =>
+      isMedicineExpiringWithinDays(medicine, now)).length;
+    return response.json({
+      totalMedicines,
+      staffMembers: staffList.filter((member) => member.active).length,
+      todayOrders: salesSummary?.todayOrders || 0,
+      todaySales: (salesSummary?.todaySalesMinor || 0) / 100,
+      lowStockMedicines,
+      expiringMedicines,
+      recentOrders: recentOrders.map(toStaffOrderResponse),
+    });
+  } catch (error) {
+    console.error("Admin dashboard overview request failed", error);
+    return response.status(500).json({ message: "Unable to load the admin dashboard overview." });
+  }
+});
+
+app.get("/api/admin/orders", authenticate, requireRoles("admin"), async (request, response) => {
+  const limit = request.query.limit === undefined ? 50 : Number(request.query.limit);
+  const paymentOnly = request.query.paymentOnly === "true";
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) {
+    return response.status(400).json({ message: "The order list limit must be between 1 and 100." });
+  }
+  try {
+    const filter = paymentOnly ? { paymentStatus: { $in: ["due", "pending"] } } : {};
+    const records = await orders.find(filter).sort({ createdAt: -1 }).limit(limit).toArray();
+    return response.json({ orders: records.map(toStaffOrderResponse) });
+  } catch (error) {
+    console.error("Admin order list request failed", error);
+    return response.status(500).json({ message: "Unable to load customer orders." });
+  }
+});
+
+app.get("/api/admin/reports", authenticate, requireRoles("admin"), async (request, response) => {
+  const days = request.query.days === undefined ? 7 : Number(request.query.days);
+  const timezoneOffsetMinutes = request.query.timezoneOffsetMinutes === undefined
+    ? 0
+    : Number(request.query.timezoneOffsetMinutes);
+  const now = new Date();
+  const todayStart = getLocalDayStart(now, timezoneOffsetMinutes);
+  if (!todayStart || !Number.isSafeInteger(days) || days < 1 || days > 31) {
+    return response.status(400).json({ message: "The report period or timezone offset is invalid." });
+  }
+  const start = new Date(todayStart.getTime() - (days - 1) * 86_400_000);
+  try {
+    const dailyTotals = await orders.aggregate([
+      { $match: { createdAt: { $gte: start } } },
+      {
+        $group: {
+          _id: {
+            $dateToString: {
+              format: "%Y-%m-%d",
+              date: "$createdAt",
+              timezone: getTimezoneLabel(timezoneOffsetMinutes),
+            },
+          },
+          orders: { $sum: 1 },
+          paidOrders: {
+            $sum: { $cond: [{ $eq: ["$paymentStatus", "paid"] }, 1, 0] },
+          },
+          salesMinor: {
+            $sum: {
+              $cond: [
+                { $eq: ["$paymentStatus", "paid"] },
+                { $ifNull: ["$totalMinor", 0] },
+                0,
+              ],
+            },
+          },
+        },
+      },
+      { $sort: { _id: 1 } },
+    ]).toArray();
+    const byDate = new Map(dailyTotals.map((day) => [day._id, day]));
+    const daysResult = Array.from({ length: days }, (_, index) => {
+      const date = new Date(start.getTime() + index * 86_400_000);
+      const dateKey = getLocalDateKey(date, timezoneOffsetMinutes);
+      const day = byDate.get(dateKey);
+      return {
+        date: dateKey,
+        orders: day?.orders || 0,
+        paidOrders: day?.paidOrders || 0,
+        sales: (day?.salesMinor || 0) / 100,
+      };
+    });
+    return response.json({
+      days,
+      totalOrders: daysResult.reduce((total, day) => total + day.orders, 0),
+      paidOrders: daysResult.reduce((total, day) => total + day.paidOrders, 0),
+      totalSales: daysResult.reduce((total, day) => total + day.sales, 0),
+      dailyTotals: daysResult,
+    });
+  } catch (error) {
+    console.error("Admin report request failed", error);
+    return response.status(500).json({ message: "Unable to load this report." });
+  }
+});
+
+app.get("/api/admin/medicines", authenticate, requireRoles("admin"), async (_request, response) => {
+  try {
+    const records = await medicines.find({}).sort({ name: 1 }).toArray();
+    return response.json({ medicines: records.map(toAdminMedicineResponse) });
+  } catch (error) {
+    console.error("Admin medicine list request failed", error);
+    return response.status(500).json({ message: "Unable to load medicines." });
+  }
+});
+
+app.post("/api/admin/medicines", authenticate, requireRoles("admin"), async (request, response) => {
+  const medicine = normalizeAdminMedicine(request.body, { includeStock: true });
+  if (!medicine) {
+    return response.status(400).json({ message: "Enter a valid medicine name, price, stock, reorder level, and expiry date." });
+  }
+  try {
+    const now = new Date();
+    const record = {
+      ...medicine,
+      isActive: true,
+      createdAt: now,
+      updatedAt: now,
+      createdBy: request.authUser.uid,
+    };
+    const result = await medicines.insertOne(record);
+    return response.status(201).json({ medicine: toAdminMedicineResponse({ ...record, _id: result.insertedId }) });
+  } catch (error) {
+    console.error("Admin medicine creation failed", error);
+    return response.status(500).json({ message: "Unable to create this medicine." });
+  }
+});
+
+app.patch("/api/admin/medicines/:medicineId", authenticate, requireRoles("admin"), async (request, response) => {
+  if (!ObjectId.isValid(request.params.medicineId)) {
+    return response.status(400).json({ message: "Provide a valid medicine." });
+  }
+  const medicine = normalizeAdminMedicine(request.body);
+  if (!medicine) {
+    return response.status(400).json({ message: "Enter a valid medicine name, price, reorder level, and expiry date." });
+  }
+  try {
+    const medicineId = new ObjectId(request.params.medicineId);
+    const result = await medicines.updateOne(
+      { _id: medicineId },
+      { $set: { ...medicine, updatedAt: new Date(), updatedBy: request.authUser.uid } },
+    );
+    if (result.matchedCount !== 1) return response.status(404).json({ message: "Medicine not found." });
+    const updatedMedicine = await medicines.findOne({ _id: medicineId });
+    return response.json({ medicine: toAdminMedicineResponse(updatedMedicine) });
+  } catch (error) {
+    console.error("Admin medicine update failed", error);
+    return response.status(500).json({ message: "Unable to update this medicine." });
+  }
+});
+
+app.patch("/api/admin/medicines/:medicineId/active", authenticate, requireRoles("admin"), async (request, response) => {
+  const { active } = request.body || {};
+  if (!ObjectId.isValid(request.params.medicineId) || typeof active !== "boolean") {
+    return response.status(400).json({ message: "Provide a valid medicine and active status." });
+  }
+  try {
+    const medicineId = new ObjectId(request.params.medicineId);
+    const result = await medicines.updateOne(
+      { _id: medicineId },
+      { $set: { isActive: active, updatedAt: new Date(), updatedBy: request.authUser.uid } },
+    );
+    if (result.matchedCount !== 1) return response.status(404).json({ message: "Medicine not found." });
+    const medicine = await medicines.findOne({ _id: medicineId });
+    return response.json({ medicine: toAdminMedicineResponse(medicine) });
+  } catch (error) {
+    console.error("Admin medicine status update failed", error);
+    return response.status(500).json({ message: "Unable to update medicine availability." });
+  }
+});
+
+app.get("/api/admin/staff", authenticate, requireRoles("admin"), async (_request, response) => {
+  try {
+    return response.json({ staffMembers: await listAdminStaffMembers() });
+  } catch (error) {
+    console.error("Admin staff list request failed", error);
+    return response.status(500).json({ message: "Unable to load staff members." });
+  }
+});
+
+app.post("/api/admin/staff", authenticate, requireRoles("admin"), async (request, response) => {
+  const email = typeof request.body?.email === "string" ? normalizeEmail(request.body.email) : "";
+  const name = typeof request.body?.name === "string" ? request.body.name.trim() : "";
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254 || name.length > 100) {
+    return response.status(400).json({ message: "Enter a valid staff email and a name under 100 characters." });
+  }
+  if (adminEmails.has(email)) {
+    return response.status(409).json({ message: "An administrator cannot be assigned as staff." });
+  }
+  try {
+    const now = new Date();
+    await staffMembers.updateOne(
+      { email },
+      {
+        $set: {
+          email,
+          name,
+          active: true,
+          source: "managed",
+          updatedAt: now,
+          updatedBy: request.authUser.uid,
+        },
+        $setOnInsert: { createdAt: now },
+      },
+      { upsert: true },
+    );
+    const staffMember = (await listAdminStaffMembers()).find((member) => member.email === email);
+    return response.status(201).json({ staffMember });
+  } catch (error) {
+    console.error("Admin staff assignment failed", error);
+    return response.status(500).json({ message: "Unable to assign this staff member." });
+  }
+});
+
+app.patch("/api/admin/staff/:email/active", authenticate, requireRoles("admin"), async (request, response) => {
+  const email = typeof request.params.email === "string" ? normalizeEmail(request.params.email) : "";
+  const { active } = request.body || {};
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || typeof active !== "boolean") {
+    return response.status(400).json({ message: "Provide a valid staff email and active status." });
+  }
+  if (adminEmails.has(email)) {
+    return response.status(409).json({ message: "An administrator cannot be changed through staff management." });
+  }
+  try {
+    const existing = await staffMembers.findOne({ email });
+    if (!existing && !staffEmails.has(email)) {
+      return response.status(404).json({ message: "Staff member not found." });
+    }
+    const now = new Date();
+    await staffMembers.updateOne(
+      { email },
+      {
+        $set: {
+          email,
+          active,
+          source: "managed",
+          updatedAt: now,
+          updatedBy: request.authUser.uid,
+        },
+        $setOnInsert: { createdAt: now, name: "" },
+      },
+      { upsert: true },
+    );
+    const staffMember = (await listAdminStaffMembers()).find((member) => member.email === email);
+    return response.json({ staffMember });
+  } catch (error) {
+    console.error("Admin staff status update failed", error);
+    return response.status(500).json({ message: "Unable to update staff access." });
   }
 });
 
@@ -1656,7 +2006,7 @@ app.post("/api/auth/signup/complete", async (request, response) => {
       displayName: verification.name,
       emailVerified: true,
     });
-    const role = roleForEmail(verification.email);
+    const role = await roleForEmail(verification.email);
     await firebaseAuth.setCustomUserClaims(user.uid, {
       ...(user.customClaims || {}),
       emailOtpVerified: true,
@@ -1709,6 +2059,8 @@ const initializeDatabase = () => {
       await verifications.createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 });
       await verifications.createIndex({ email: 1 }, { unique: true });
       await coupons.createIndex({ code: 1 }, { unique: true });
+      await staffMembers.createIndex({ email: 1 }, { unique: true });
+      await orders.createIndex({ createdAt: -1 });
       await orders.createIndex({ customerUid: 1, createdAt: -1 });
       await orders.createIndex(
         { customerUid: 1, idempotencyKey: 1 },
