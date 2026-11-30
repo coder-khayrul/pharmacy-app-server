@@ -38,6 +38,12 @@ import {
   normalizeCustomerWishlist,
 } from "./customer-state.js";
 import {
+  isValidProfileAvatar,
+  syncUserProfile,
+  userProfileFilter,
+  validateUserProfileUpdate,
+} from "./user-profiles.js";
+import {
   getLocalDayStart,
   getMedicineExpiryDate,
   getNextFulfillmentStatus,
@@ -422,27 +428,6 @@ const roleForEmail = async (email) => {
   return resolveRoleForEmail(email, { adminEmails, staffEmails, staffMember });
 };
 const validRoles = new Set(["customer", "staff", "admin"]);
-const syncUserProfile = async ({ uid, email, name, role }) => {
-  const now = new Date();
-  await userProfiles.updateOne(
-    { _id: uid },
-    {
-      $set: {
-        uid,
-        email: normalizeEmail(email || ""),
-        name: typeof name === "string" ? name.trim().slice(0, 100) : "",
-        role,
-        updatedAt: now,
-      },
-      $setOnInsert: {
-        createdAt: now,
-        cart: {},
-        wishlist: [],
-      },
-    },
-    { upsert: true },
-  );
-};
 const authenticate = async (request, response, next) => {
   const idToken = request.headers.authorization?.replace(/^Bearer\s+/i, "");
   if (!idToken) return response.status(401).json({ message: "Sign in to continue." });
@@ -457,6 +442,7 @@ const authenticate = async (request, response, next) => {
       uid: decodedToken.uid,
       email: decodedToken.email || "",
       name: typeof decodedToken.name === "string" ? decodedToken.name : "",
+      allowEmailMatch: isProvisionedAccount,
       role: isProvisionedAccount
         ? await roleForEmail((decodedToken.email || "").toLowerCase())
         : "customer",
@@ -539,7 +525,7 @@ app.get("/", (_request, response) => response.json({ ok: true, service: "PharmaC
 
 app.get("/api/auth/me", authenticate, async (request, response) => {
   try {
-    await syncUserProfile(request.authUser);
+    await syncUserProfile(userProfiles, request.authUser);
     return response.json({ uid: request.authUser.uid, role: request.authUser.role });
   } catch (error) {
     console.error("User profile synchronization failed", error);
@@ -547,11 +533,100 @@ app.get("/api/auth/me", authenticate, async (request, response) => {
   }
 });
 
+app.get("/api/auth/profile", authenticate, async (request, response) => {
+  try {
+    await syncUserProfile(userProfiles, request.authUser);
+    const userProfile = await userProfiles.findOne(userProfileFilter(request.authUser.uid));
+    return response.json({
+      profile: {
+        uid: request.authUser.uid,
+        role: request.authUser.role,
+        email: normalizeEmail(request.authUser.email),
+        name: userProfile?.name || request.authUser.name,
+        phoneNumber: userProfile?.phoneNumber || "",
+        gender: userProfile?.gender || "",
+        dateOfBirth: userProfile?.dateOfBirth || "",
+        address: userProfile?.address || "",
+        avatarDataUrl: userProfile?.avatarDataUrl || "",
+      },
+    });
+  } catch (error) {
+    console.error("User profile load failed", error);
+    return response.status(500).json({ message: "Unable to load your profile." });
+  }
+});
+
+app.put("/api/auth/profile", authenticate, async (request, response) => {
+  const validation = validateUserProfileUpdate(request.body, request.authUser.role);
+  if (validation.error) return response.status(400).json({ message: validation.error });
+
+  try {
+    await syncUserProfile(userProfiles, request.authUser);
+    await firebaseAuth.updateUser(request.authUser.uid, { displayName: validation.values.name });
+    await userProfiles.updateOne(
+      userProfileFilter(request.authUser.uid),
+      { $set: { ...validation.values, updatedAt: new Date() } },
+    );
+    const userProfile = await userProfiles.findOne(userProfileFilter(request.authUser.uid));
+    return response.json({
+      profile: {
+        uid: request.authUser.uid,
+        role: request.authUser.role,
+        email: normalizeEmail(request.authUser.email),
+        name: userProfile?.name || validation.values.name,
+        phoneNumber: userProfile?.phoneNumber || "",
+        gender: userProfile?.gender || "",
+        dateOfBirth: userProfile?.dateOfBirth || "",
+        address: userProfile?.address || "",
+        avatarDataUrl: userProfile?.avatarDataUrl || "",
+      },
+    });
+  } catch (error) {
+    console.error("User profile update failed", error);
+    return response.status(500).json({ message: "Unable to save your profile changes." });
+  }
+});
+
+app.put(
+  "/api/auth/profile/avatar",
+  authenticate,
+  express.text({ type: "text/plain", limit: "2mb" }),
+  async (request, response) => {
+    if (!isValidProfileAvatar(request.body)) {
+      return response.status(400).json({ message: "Choose a valid JPEG image smaller than 1 MB." });
+    }
+
+    try {
+      await syncUserProfile(userProfiles, request.authUser);
+      const avatarDataUrl = `data:image/jpeg;base64,${request.body}`;
+      await userProfiles.updateOne(
+        userProfileFilter(request.authUser.uid),
+        { $set: { avatarDataUrl, updatedAt: new Date() } },
+      );
+      return response.json({ avatarDataUrl });
+    } catch (error) {
+      console.error("User profile picture update failed", error);
+      return response.status(500).json({ message: "Unable to update your profile picture." });
+    }
+  },
+);
+
+app.delete("/api/auth/me", authenticate, requireRoles("customer"), async (request, response) => {
+  try {
+    await firebaseAuth.deleteUser(request.authUser.uid);
+    await userProfiles.deleteOne(userProfileFilter(request.authUser.uid));
+    return response.json({ deleted: true });
+  } catch (error) {
+    console.error("Customer account deletion failed", error);
+    return response.status(500).json({ message: "Unable to delete your account. Contact support for help." });
+  }
+});
+
 app.get("/api/customer/state", authenticate, async (request, response) => {
   try {
-    await syncUserProfile(request.authUser);
+    await syncUserProfile(userProfiles, request.authUser);
     const profile = await userProfiles.findOne(
-      { _id: request.authUser.uid },
+      userProfileFilter(request.authUser.uid),
       { projection: { cart: 1, wishlist: 1 } },
     );
     return response.json({
@@ -568,9 +643,9 @@ app.put("/api/customer/state/cart", authenticate, async (request, response) => {
   const cart = normalizeCustomerCart(request.body?.cart);
   if (!cart) return response.status(400).json({ message: "The cart contains invalid products or quantities." });
   try {
-    await syncUserProfile(request.authUser);
+    await syncUserProfile(userProfiles, request.authUser);
     await userProfiles.updateOne(
-      { _id: request.authUser.uid },
+      userProfileFilter(request.authUser.uid),
       { $set: { cart, updatedAt: new Date() } },
     );
     return response.json({ saved: true });
@@ -584,9 +659,9 @@ app.put("/api/customer/state/wishlist", authenticate, async (request, response) 
   const wishlist = normalizeCustomerWishlist(request.body?.wishlist);
   if (!wishlist) return response.status(400).json({ message: "The wishlist contains invalid products." });
   try {
-    await syncUserProfile(request.authUser);
+    await syncUserProfile(userProfiles, request.authUser);
     await userProfiles.updateOne(
-      { _id: request.authUser.uid },
+      userProfileFilter(request.authUser.uid),
       { $set: { wishlist, updatedAt: new Date() } },
     );
     return response.json({ saved: true });
@@ -2012,11 +2087,12 @@ app.post("/api/auth/signup/complete", async (request, response) => {
       emailOtpVerified: true,
       role,
     });
-    await syncUserProfile({
+    await syncUserProfile(userProfiles, {
       uid: user.uid,
       email: verification.email,
       name: user.displayName || verification.name,
       role,
+      allowEmailMatch: true,
     });
     return response.json({ message: "Your email is verified and your account is ready.", role });
   } catch (error) {
