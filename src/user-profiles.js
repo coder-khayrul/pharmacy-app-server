@@ -8,6 +8,7 @@ const profileFieldsByRole = {
   admin: new Set(["name", "phoneNumber"]),
 };
 const allowedGenders = new Set(["", "female", "male", "other", "prefer-not-to-say"]);
+const allowedCustomerGenders = new Set(["", "female", "male"]);
 
 export const validateUserProfileUpdate = (body, role) => {
   if (!body || typeof body !== "object" || Array.isArray(body)) {
@@ -38,7 +39,8 @@ export const validateUserProfileUpdate = (body, role) => {
   const values = { name, phoneNumber };
   if (role !== "admin") {
     const gender = typeof body.gender === "string" ? body.gender : "";
-    if (!allowedGenders.has(gender)) {
+    const roleGenders = role === "customer" ? allowedCustomerGenders : allowedGenders;
+    if (!roleGenders.has(gender)) {
       return { error: "Choose a valid gender option." };
     }
 

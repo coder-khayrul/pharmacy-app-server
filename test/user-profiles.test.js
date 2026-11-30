@@ -76,14 +76,14 @@ test("profile updates allow only fields editable by the account role", () => {
   assert.deepEqual(validateUserProfileUpdate({
     name: "  Customer Name ",
     phoneNumber: "+880 1712-345678",
-    gender: "prefer-not-to-say",
+    gender: "female",
     dateOfBirth: "2001-02-03",
     address: "  Pharmacy Road  ",
   }, "customer"), {
     values: {
       name: "Customer Name",
       phoneNumber: "+880 1712-345678",
-      gender: "prefer-not-to-say",
+      gender: "female",
       dateOfBirth: "2001-02-03",
       address: "Pharmacy Road",
     },
@@ -109,6 +109,19 @@ test("profile updates allow only fields editable by the account role", () => {
     dateOfBirth: "2026-02-30",
     address: "",
   }, "customer").error, "Enter a valid date of birth that is not in the future.");
+  assert.equal(validateUserProfileUpdate({
+    name: "Customer Name",
+    phoneNumber: "",
+    gender: "other",
+    dateOfBirth: "",
+    address: "",
+  }, "customer").error, "Choose a valid gender option.");
+  assert.equal(validateUserProfileUpdate({
+    name: "Staff Name",
+    phoneNumber: "",
+    gender: "other",
+    dateOfBirth: "",
+  }, "staff").values.gender, "other");
 });
 
 test("profile avatar validation accepts bounded JPEG data only", () => {
