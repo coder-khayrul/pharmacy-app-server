@@ -12,6 +12,7 @@ import nodemailer from "nodemailer";
 import Stripe from "stripe";
 import {
   convertBdtMinorToUsdCents,
+  calculateCartDiscountMinor,
   isStripeBdtUnsupportedError,
   isValidBdtUsdRate,
   isVerifiedStripePayment,
@@ -634,10 +635,15 @@ app.post("/api/checkout/orders", authenticate, requireRoles("customer"), async (
         unitPriceMinor,
       });
     }
-    const totalMinor = toSafeMinorUnitsTotal(itemsForOrder);
-    if (totalMinor === null) {
+    const subtotalMinor = toSafeMinorUnitsTotal(itemsForOrder);
+    if (subtotalMinor === null) {
       return response.status(400).json({ message: "The order total is invalid." });
     }
+    const discountMinor = calculateCartDiscountMinor(subtotalMinor);
+    if (discountMinor === null) {
+      return response.status(400).json({ message: "The order discount is invalid." });
+    }
+    const totalMinor = subtotalMinor - discountMinor;
     if (paymentMethod === "bkash" && !isBkashConfigured()) {
       return response.status(503).json({ message: "bKash sandbox payments are not configured on the server." });
     }
@@ -659,6 +665,8 @@ app.post("/api/checkout/orders", authenticate, requireRoles("customer"), async (
         address: customer.address.trim(),
       },
       items: itemsForOrder,
+      subtotalMinor,
+      discountMinor,
       totalMinor,
       currency: "BDT",
       paymentMethod,
@@ -788,6 +796,11 @@ app.post("/api/checkout/orders", authenticate, requireRoles("customer"), async (
     }
   } catch (error) {
     console.error("Checkout order creation failed", error);
+    if (error?.code === "amount_too_small") {
+      return response.status(400).json({
+        message: "Stripe card payments require a payable total of about ৳65 after discounts. The exact minimum can vary with exchange rates.",
+      });
+    }
     return response.status(502).json({ message: "Unable to start your payment. Please try again." });
   }
 });
@@ -809,6 +822,8 @@ app.get("/api/checkout/orders/:orderId", authenticate, requireRoles("customer"),
         fulfillmentStatus: order.fulfillmentStatus || "pending",
         paymentMethod: order.paymentMethod,
         paymentStatus: order.paymentStatus,
+        subtotal: (order.subtotalMinor ?? order.totalMinor) / 100,
+        discount: (order.discountMinor ?? 0) / 100,
         total: order.totalMinor / 100,
         currency: order.currency,
         paymentCurrency: order.stripeCurrency || order.currency.toLowerCase(),

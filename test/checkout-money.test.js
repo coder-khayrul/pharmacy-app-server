@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  calculateCartDiscountMinor,
   convertBdtMinorToUsdCents,
   isStripeBdtUnsupportedError,
   isValidBdtUsdRate,
@@ -23,6 +24,14 @@ test("order totals stay in integer paisa", () => {
     { unitPriceMinor: 1, quantity: 5 },
   ]), 250005);
   assert.equal(toSafeMinorUnitsTotal([{ unitPriceMinor: Number.MAX_SAFE_INTEGER, quantity: 2 }]), null);
+});
+
+test("20% cart discount applies at ৳100 subtotal and rounds to paisa", () => {
+  assert.equal(calculateCartDiscountMinor(9999), 0);
+  assert.equal(calculateCartDiscountMinor(10000), 2000);
+  assert.equal(calculateCartDiscountMinor(10003), 2001);
+  assert.equal(calculateCartDiscountMinor(Number.MAX_SAFE_INTEGER), Number((BigInt(Number.MAX_SAFE_INTEGER) * 20n + 50n) / 100n));
+  assert.equal(calculateCartDiscountMinor(-1), null);
 });
 
 test("USD fallback converts BDT paisa to USD cents using only the supplied rate", () => {

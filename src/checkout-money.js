@@ -27,6 +27,12 @@ export const toSafeMinorUnitsTotal = (items) => {
   return total > 0n ? Number(total) : null;
 };
 
+export const calculateCartDiscountMinor = (subtotalMinor) => {
+  if (!Number.isSafeInteger(subtotalMinor) || subtotalMinor < 0) return null;
+  if (subtotalMinor < 10000) return 0;
+  return Number((BigInt(subtotalMinor) * 20n + 50n) / 100n);
+};
+
 export const convertBdtMinorToUsdCents = (bdtMinor, rateValue) => {
   if (!Number.isSafeInteger(bdtMinor) || bdtMinor <= 0) return null;
   const rateText = typeof rateValue === "string" ? rateValue.trim() : String(rateValue ?? "");
