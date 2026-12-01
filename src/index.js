@@ -23,6 +23,7 @@ import {
   normalizeCouponCode,
   normalizeCouponDefinition,
 } from "./coupons.js";
+import { buildOrderInvoiceEmail } from "./invoice-email.js";
 import {
   getLocalDateKey,
   getTimezoneLabel,
@@ -204,6 +205,7 @@ const toStaffOrderResponse = (order) => ({
   orderNumber: `PC-${order._id.toString().slice(-8).toUpperCase()}`,
   status: order.status,
   fulfillmentStatus: order.fulfillmentStatus || "pending",
+  invoiceEmailStatus: order.invoiceEmailStatus || undefined,
   paymentMethod: order.paymentMethod,
   paymentStatus: order.paymentStatus,
   customer: {
@@ -466,6 +468,45 @@ const createMailer = () => {
     auth: { user, pass: password },
   });
 };
+const sendOrderInvoiceEmail = async (order) => {
+  const invoice = buildOrderInvoiceEmail(order);
+  await createMailer().sendMail({
+    from: process.env.SMTP_FROM,
+    ...invoice,
+  });
+};
+const deliverOrderInvoice = async (order) => {
+  try {
+    await sendOrderInvoiceEmail(order);
+  } catch (error) {
+    await orders.updateOne(
+      { _id: order._id, invoiceEmailStatus: "sending" },
+      { $set: { invoiceEmailStatus: "failed", invoiceEmailFailedAt: new Date() } },
+    );
+    throw error;
+  }
+  const result = await orders.updateOne(
+    { _id: order._id, invoiceEmailStatus: "sending" },
+    {
+      $set: { invoiceEmailStatus: "sent", invoiceEmailedAt: new Date() },
+      $unset: { invoiceEmailFailedAt: "" },
+    },
+  );
+  if (result.modifiedCount !== 1) {
+    throw new Error("Invoice email was sent, but its delivery status could not be recorded.");
+  }
+  return orders.findOne({ _id: order._id });
+};
+const claimOrderInvoice = (orderId) => orders.updateOne(
+  { _id: orderId, invoiceEmailStatus: { $nin: ["sending", "sent"] } },
+  {
+    $set: {
+      invoiceEmailStatus: "sending",
+      invoiceEmailSendingAt: new Date(),
+    },
+    $unset: { invoiceEmailFailedAt: "" },
+  },
+);
 
 app.get("/api/health", (_request, response) => response.json({ ok: true }));
 app.get("/", (_request, response) => response.json({ ok: true, service: "PharmaCare API" }));
@@ -813,10 +854,101 @@ app.patch("/api/staff/orders/:orderId/fulfillment", authenticate, requireRoles("
       return response.status(409).json({ message: "This order changed. Refresh and try again." });
     }
     const updatedOrder = await orders.findOne({ _id: orderId });
+    if (fulfillmentStatus === "processing") {
+      try {
+        const claim = await claimOrderInvoice(orderId);
+        if (claim.modifiedCount !== 1) {
+          const currentOrder = await orders.findOne({ _id: orderId });
+          if (!currentOrder) return response.status(404).json({ message: "Order not found." });
+          if (currentOrder.invoiceEmailStatus === "sent") {
+            return response.json({ order: toStaffOrderResponse(currentOrder) });
+          }
+          return response.status(409).json({
+            message: "The order was confirmed, but its invoice email is already being sent. Refresh this order shortly.",
+          });
+        }
+        const claimedOrder = await orders.findOne({ _id: orderId });
+        const invoicedOrder = await deliverOrderInvoice(claimedOrder);
+        return response.json({ order: toStaffOrderResponse(invoicedOrder) });
+      } catch (error) {
+        console.error("Order confirmation invoice email failed", error);
+        return response.status(error.message?.startsWith("Email delivery is not configured") ? 503 : 502)
+          .json({ message: "The order was confirmed, but its invoice email could not be sent. Retry the invoice from the order card." });
+      }
+    }
     return response.json({ order: toStaffOrderResponse(updatedOrder) });
   } catch (error) {
     console.error("Staff order fulfillment update failed", error);
     return response.status(500).json({ message: "Unable to update order fulfillment." });
+  }
+});
+
+app.post("/api/staff/orders/:orderId/invoice", authenticate, requireRoles("admin", "staff"), async (request, response) => {
+  if (!ObjectId.isValid(request.params.orderId)) {
+    return response.status(400).json({ message: "Provide a valid order." });
+  }
+  try {
+    const orderId = new ObjectId(request.params.orderId);
+    const order = await orders.findOne({ _id: orderId });
+    if (!order) return response.status(404).json({ message: "Order not found." });
+    const confirmedFulfillmentOrder = ["processing", "ready", "completed"].includes(order.fulfillmentStatus);
+    if (!confirmedFulfillmentOrder) {
+      return response.status(409).json({ message: "Confirm the order before sending its invoice." });
+    }
+    if (order.invoiceEmailStatus === "sent") {
+      return response.json({ order: toStaffOrderResponse(order) });
+    }
+
+    const staleSendingAt = new Date(Date.now() - 10 * 60_000);
+    const claim = await orders.updateOne(
+      {
+        _id: orderId,
+        $and: [
+          { fulfillmentStatus: { $in: ["processing", "ready", "completed"] } },
+          {
+            $or: [
+              { invoiceEmailStatus: { $exists: false } },
+              { invoiceEmailStatus: "failed" },
+              {
+                invoiceEmailStatus: "sending",
+                invoiceEmailSendingAt: { $lte: staleSendingAt },
+              },
+            ],
+          },
+        ],
+      },
+      {
+        $set: {
+          invoiceEmailStatus: "sending",
+          invoiceEmailSendingAt: new Date(),
+        },
+        $unset: { invoiceEmailFailedAt: "" },
+      },
+    );
+    if (claim.modifiedCount !== 1) {
+      const currentOrder = await orders.findOne({ _id: orderId });
+      if (currentOrder?.invoiceEmailStatus === "sent") {
+        return response.json({ order: toStaffOrderResponse(currentOrder) });
+      }
+      return response.status(409).json({
+        message: currentOrder?.invoiceEmailStatus === "sending"
+          ? "The invoice email is already being sent. Refresh this order shortly."
+          : "The invoice email cannot be retried for this order yet.",
+      });
+    }
+
+    const claimedOrder = await orders.findOne({ _id: orderId });
+    try {
+      const invoicedOrder = await deliverOrderInvoice(claimedOrder);
+      return response.json({ order: toStaffOrderResponse(invoicedOrder) });
+    } catch (error) {
+      console.error("Order invoice email retry failed", error);
+      return response.status(error.message?.startsWith("Email delivery is not configured") ? 503 : 502)
+        .json({ message: "Unable to send the invoice email. Check the email configuration and try again." });
+    }
+  } catch (error) {
+    console.error("Staff invoice email request failed", error);
+    return response.status(500).json({ message: "Unable to send this invoice email." });
   }
 });
 
